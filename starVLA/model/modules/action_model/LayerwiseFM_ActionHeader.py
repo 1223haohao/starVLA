@@ -269,14 +269,46 @@ class LayerwiseFlowmatchingActionHead(nn.Module):
         return BatchFeature(data=batch)
 
 
-    def forward(self, vl_embs_list: list, actions: torch.Tensor, state: torch.Tensor = None):
+    def forward(self, vl_embs_list: list, actions: torch.Tensor, state: torch.Tensor = None,
+                action_mask: torch.Tensor = None, return_component_losses: bool = False):
         """
-        vl_embs: list of torch.Tensor, each shape (B, seq_length, feature_dim)
-        actions: shape (B, future_action_window_size, D_action)
+        Forward pass with optional action mask for unified action space.
+
+        Args:
+            vl_embs_list: list of torch.Tensor, each shape (B, seq_length, feature_dim)
+            actions: shape (B, future_action_window_size, D_action)
+            state: optional state tensor
+            action_mask: optional boolean mask of shape (D_action,) or (B, D_action) indicating
+                        which action dimensions are valid. True = valid, False = invalid/padding.
+                        If None, all dimensions are considered valid.
+            return_component_losses: if True, return dict with component losses
+
+        Returns:
+            loss: scalar loss value (if return_component_losses=False)
+            or dict with 'total_loss' and component losses (if return_component_losses=True)
         """
         device = actions.device
         num_layers = len(vl_embs_list)
         B, L, D = vl_embs_list[0].shape
+
+        # Define component dimension ranges for unified 80-dim action space
+        COMPONENT_RANGES = {
+            'right_arm_joints': (0, 7),      # 0-6: right arm joints
+            'right_ee_pos': (7, 10),         # 7-9: right ee position
+            'right_ee_quat': (10, 14),       # 10-13: right ee quaternion
+            'right_gripper': (14, 15),       # 14: right gripper
+            'right_fingers': (15, 27),       # 15-26: right finger joints
+            'left_arm_joints': (27, 34),     # 27-33: left arm joints
+            'left_ee_pos': (34, 37),         # 34-36: left ee position
+            'left_ee_quat': (37, 41),        # 37-40: left ee quaternion
+            'left_gripper': (41, 42),        # 41: left gripper
+            'left_fingers': (42, 54),        # 42-53: left finger joints
+            'chassis_pos': (54, 57),         # 54-56: chassis position
+            'chassis_quat': (57, 61),        # 57-60: chassis quaternion
+            'head_joints': (61, 63),         # 61-62: head joints
+            'torso_joints': (63, 66),        # 63-65: torso joints
+            'reserved': (66, 80),            # 66-79: reserved
+        }
         # Embed noised action trajectory.
         noise = torch.randn(actions.shape, device=actions.device, dtype=actions.dtype)
         t = self.sample_time(actions.shape[0], device=actions.device, dtype=actions.dtype)
@@ -284,6 +316,21 @@ class LayerwiseFlowmatchingActionHead(nn.Module):
 
         noisy_trajectory = (1 - t) * noise + t * actions
         velocity = actions - noise
+
+        # For unified action space: ensure invalid dimensions stay zero during training
+        # This prevents the model from learning non-zero values in padded dimensions
+        if action_mask is not None:
+            # Apply mask to ground truth actions to ensure invalid dims are 0
+            if action_mask.dim() == 1:
+                mask_expanded = action_mask.unsqueeze(0).unsqueeze(0).expand_as(actions)
+            elif action_mask.dim() == 2:
+                mask_expanded = action_mask.unsqueeze(1).expand_as(actions)
+            else:
+                mask_expanded = action_mask
+
+            actions = actions * mask_expanded.float()
+            velocity = velocity * mask_expanded.float()
+            noisy_trajectory = noisy_trajectory * mask_expanded.float()
 
         # Convert (continuous) t -> discrete if needed
         t_discretized = (t[:, 0, 0] * self.num_timestep_buckets).long()
@@ -316,15 +363,102 @@ class LayerwiseFlowmatchingActionHead(nn.Module):
             )
         
         # TODO miss self att and _process_output, but work well
+        model_output = self.model.norm_out(model_output)
         pred = self.action_decoder(model_output)
         pred_actions = pred[:, -actions.shape[1] :]
 
-        # Slice out only the action portion of pred and target.
-        loss = ((pred_actions - velocity) ** 2).mean()
+        # Compute loss with optional action mask
+        diff_squared = (pred_actions - velocity) ** 2
+
+        if action_mask is not None:
+            # Ensure action_mask is on correct device and has correct dtype
+            if not isinstance(action_mask, torch.Tensor):
+                action_mask = torch.tensor(action_mask, device=device, dtype=torch.bool)
+            else:
+                action_mask = action_mask.to(device=device, dtype=torch.bool)
+
+            # Handle different mask shapes
+            # Expected: (B, D_action) from QwenPI.py after repeat
+            if action_mask.dim() == 1:
+                # Fallback: (D_action,) - broadcast to (B, T, D_action)
+                action_mask = action_mask.unsqueeze(0).unsqueeze(0).expand(pred_actions.shape)  # (B, T, D)
+            elif action_mask.dim() == 2:
+                # Shape (B, D_action) - broadcast to (B, T, D_action)
+                # Should already match batch size from QwenPI.py
+                if action_mask.shape[0] != pred_actions.shape[0]:
+                    raise ValueError(
+                        f"action_mask batch size {action_mask.shape[0]} does not match "
+                        f"pred_actions batch size {pred_actions.shape[0]}"
+                    )
+                action_mask = action_mask.unsqueeze(1).expand(-1, pred_actions.shape[1], -1)  # (B, T, D)
+            elif action_mask.dim() == 3:
+                # Already the right shape (B, T, D_action)
+                pass  # No expansion needed
+            else:
+                raise ValueError(f"Unexpected action_mask shape: {action_mask.shape}")
+
+            # Compute masked MSE loss
+            # Since we already masked actions, velocity, and noisy_trajectory above,
+            # the model will learn to predict zero velocity for invalid dimensions
+            masked_diff = diff_squared * action_mask.float()
+
+            # Compute mean over valid elements only
+            # num_valid is the total count of True values in the mask (B, T, D)
+            # So we only need to divide by num_valid, not multiply by B*T again
+            num_valid = action_mask.float().sum()
+            if num_valid > 0:
+                loss = masked_diff.sum() / num_valid
+            else:
+                # Fallback to mean if no valid elements (shouldn't happen in practice)
+                loss = diff_squared.mean()
+
+            # Compute component losses if requested
+            if return_component_losses:
+                component_losses = {}
+                total_valid_elements = 0
+
+                for comp_name, (start_dim, end_dim) in COMPONENT_RANGES.items():
+                    # Create component mask (only this component's dimensions)
+                    comp_mask = torch.zeros_like(action_mask)
+                    comp_mask[:, :, start_dim:end_dim] = action_mask[:, :, start_dim:end_dim]
+
+                    # Compute component loss (already masked in the data)
+                    # comp_num_valid is the count of True values for this component
+                    comp_num_valid = comp_mask.float().sum()
+                    if comp_num_valid > 0:
+                        comp_loss = (diff_squared * comp_mask.float()).sum() / comp_num_valid
+                        component_losses[comp_name] = comp_loss.item()
+                        total_valid_elements += comp_num_valid.item()
+                    else:
+                        component_losses[comp_name] = 0.0
+
+                return {
+                    'total_loss': loss,
+                    'component_losses': component_losses,
+                    'num_valid_elements': total_valid_elements
+                }
+        else:
+            # No mask, use all dimensions
+            loss = diff_squared.mean()
+
+            # Compute component losses if requested
+            if return_component_losses:
+                component_losses = {}
+                for comp_name, (start_dim, end_dim) in COMPONENT_RANGES.items():
+                    comp_slice = diff_squared[:, :, start_dim:end_dim]
+                    comp_loss = comp_slice.mean()
+                    component_losses[comp_name] = comp_loss.item()
+
+                return {
+                    'total_loss': loss,
+                    'component_losses': component_losses,
+                    'num_valid_elements': actions.shape[0] * actions.shape[1] * actions.shape[2]
+                }
+
         return loss
 
     @torch.no_grad()
-    def predict_action(self, vl_embs_list: list, state: torch.Tensor = None) -> torch.Tensor:
+    def predict_action(self, vl_embs_list: list, state: torch.Tensor = None, action_mask: torch.Tensor = None) -> torch.Tensor:
         # Set initial actions as the sampled noise.
         batch_size = vl_embs_list[0].shape[0]
         device = vl_embs_list[0].device
@@ -333,6 +467,16 @@ class LayerwiseFlowmatchingActionHead(nn.Module):
             dtype=vl_embs_list[0].dtype,
             device=device,
         )
+
+        # For unified action space: ensure invalid dimensions start and stay zero
+        if action_mask is not None:
+            action_mask = action_mask.to(device).float()
+            # Handle different mask shapes from eval
+            if action_mask.dim() == 2:  # (batch_size, action_dim)
+                action_mask = action_mask.unsqueeze(1).expand(-1, self.action_horizon, -1)
+            elif action_mask.dim() == 1:  # (action_dim,)
+                action_mask = action_mask.unsqueeze(0).unsqueeze(0).expand_as(actions)
+            actions = actions * action_mask  # Zero out invalid dimensions initially
 
         num_steps = self.num_inference_timesteps
         dt = 1.0 / num_steps
@@ -374,12 +518,18 @@ class LayerwiseFlowmatchingActionHead(nn.Module):
                     encoder_hidden_states=vl_embs_list[layer_idx],
                     temb=temb,
                 )
-            # TODO miss self att and _process_output 
+            # Apply norm_out (same as forward)
+            model_output = self.model.norm_out(model_output)
             pred = self.action_decoder(model_output)
             pred_velocity = pred[:, -self.action_horizon :]
 
             # Euler integration
             actions = actions + dt * pred_velocity
+
+            # Ensure invalid dimensions stay zero during sampling
+            if action_mask is not None:
+                # action_mask should already be (batch_size, time_steps, action_dim)
+                actions = actions * action_mask
         return actions
 
     @property

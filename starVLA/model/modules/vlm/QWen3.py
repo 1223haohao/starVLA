@@ -74,6 +74,18 @@ class _QWen3_VL_Interface(nn.Module):
             self._ACTION_TOKEN_MIN = _ACTION_TOKEN_MIN
             self._ACTION_TOKEN_MAX = _ACTION_TOKEN_MAX
 
+        # Expose visual encoder for different learning rates
+        # Qwen3-VL typically has visual components under model.visual
+        if hasattr(self.model, 'visual'):
+            self.visual_encoder = self.model.visual
+        else:
+            # Try to find visual components in the model
+            self.visual_encoder = None
+            for name, module in self.model.named_modules():
+                if 'visual' in name.lower() and hasattr(module, 'parameters'):
+                    self.visual_encoder = module
+                    break
+
     def forward(
         self,
         **kwargs,

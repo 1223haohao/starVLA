@@ -52,6 +52,16 @@ class EmbodimentTag(Enum):
     The Franka Emika Panda robot.
     """
 
+    GALAXEA_R1_LITE = "galaxea_r1_lite"
+    """
+    The Galaxea R1 Lite robot (dual-arm mobile manipulator).
+    """
+
+    AGIBOT_A2D = "agibot_a2d"
+    """
+    The AgiBot A2D robot (dual-arm mobile manipulator).
+    """
+
 # Embodiment tag string: to projector index in the Action Expert Module
 EMBODIMENT_TAG_MAPPING = {
     EmbodimentTag.NEW_EMBODIMENT.value: 31,
@@ -61,6 +71,8 @@ EMBODIMENT_TAG_MAPPING = {
     EmbodimentTag.AGIBOT_GENIE1.value: 26,
     EmbodimentTag.GR1.value: 24,
     EmbodimentTag.FRANKA.value: 25,
+    EmbodimentTag.GALAXEA_R1_LITE.value: 27,
+    EmbodimentTag.AGIBOT_A2D.value: 28,
 }
 
 # Robot type to embodiment tag mapping
@@ -72,4 +84,6 @@ ROBOT_TYPE_TO_EMBODIMENT_TAG = {
     "demo_sim_franka_delta_joints": EmbodimentTag.FRANKA,
     "custom_robot_config": EmbodimentTag.NEW_EMBODIMENT,
     "fourier_gr1_arms_waist": EmbodimentTag.GR1,
+    "galaxea_r1_lite_computed_ee": EmbodimentTag.GALAXEA_R1_LITE,
+    "agibot_a2d": EmbodimentTag.AGIBOT_A2D,
 }

@@ -15,11 +15,15 @@ Conventions:
 import argparse
 import json
 import os
+import warnings
 from pathlib import Path
 from typing import Tuple
 from torch.utils.data import DataLoader
 import numpy as np
 import time
+
+# Suppress urllib3 InsecureRequestWarning for internal endpoints
+warnings.filterwarnings("ignore", message=".*InsecureRequestWarning.*")
 
 # Third-Party Libraries
 import torch
@@ -252,8 +256,17 @@ class VLAMTrainer(TrainerUtils):
 
                 # record to W&B
                 wandb.log(metrics, step=self.completed_steps)
-                # debug output
-                logger.info(f"Step {self.completed_steps}, Loss: {metrics})")
+
+                # debug output with detailed timing information
+                logger.info(f"Step {self.completed_steps}, "
+                           f"VLA Load: {metrics.get('vla_load_time', 'N/A'):.3f}s, "
+                           f"VLM Load: {metrics.get('vlm_load_time', 'N/A'):.3f}s, "
+                           f"VLA Forward: {metrics.get('vla_forward_time', 'N/A'):.3f}s, "
+                           f"VLA Forward Only: {metrics.get('vla_forward_only_time', 'N/A'):.3f}s, "
+                           f"VLA Backward: {metrics.get('vla_backward_time', 'N/A'):.3f}s, "
+                           f"VLM Forward: {metrics.get('vlm_forward_time', 'N/A'):.3f}s, "
+                           f"Action Loss: {metrics.get('action_dit_loss', 'N/A'):.4f}, "
+                           f"VLM Loss: {metrics.get('vlm_loss', 'N/A'):.4f}")
 
     def _create_data_iterators(self):
         """create data iterators"""
@@ -262,6 +275,8 @@ class VLAMTrainer(TrainerUtils):
 
     def _get_next_batch(self):
         """get next batch (automatically handle data loop)"""
+        # Measure VLA data loading time
+        t_start_vla = time.perf_counter()
         try:
             batch_vla = next(self.vla_iter)
         except StopIteration:
@@ -272,7 +287,11 @@ class VLAMTrainer(TrainerUtils):
                 self.vla_train_dataloader, self.vla_epoch_count
             )
             batch_vla = next(self.vla_iter)
+        t_end_vla = time.perf_counter()
+        vla_load_time = t_end_vla - t_start_vla
 
+        # Measure VLM data loading time
+        t_start_vlm = time.perf_counter()
         try:
             batch_vlm = next(self.vlm_iter)
         except StopIteration:
@@ -280,8 +299,10 @@ class VLAMTrainer(TrainerUtils):
                 self.vlm_epoch_count = 0
             self.vlm_iter, self.vlm_epoch_count = self._reset_dataloader(self.vlm_train_dataloader, self.vlm_epoch_count)
             batch_vlm = next(self.vlm_iter)
+        t_end_vlm = time.perf_counter()
+        vlm_load_time = t_end_vlm - t_start_vlm
 
-        return batch_vla, batch_vlm
+        return batch_vla, batch_vlm, vla_load_time, vlm_load_time
 
     def train(self):
         """execute training loop"""
@@ -298,14 +319,16 @@ class VLAMTrainer(TrainerUtils):
 
         # main training loop
         while self.completed_steps < self.config.trainer.max_train_steps:
-            # get data batch
+            # get data batch with detailed timing
+            # step_metrics = {}
+            # step_metrics = self.eval_action_model(step_metrics)
             t_start_data = time.perf_counter()
-            batch_vla, batch_vlm = self._get_next_batch()
+            batch_vla, batch_vlm, vla_load_time, vlm_load_time = self._get_next_batch()
             t_end_data = time.perf_counter()
-            # execute training step
-            t_start_model = time.perf_counter()
+            total_data_time = t_end_data - t_start_data
+
+            # execute training step with detailed timing
             step_metrics = self._train_step(batch_vla, batch_vlm)
-            t_end_model = time.perf_counter()
             # update progress
             if self.accelerator.sync_gradients:
                 progress_bar.update(1)
@@ -314,8 +337,12 @@ class VLAMTrainer(TrainerUtils):
             if self.accelerator.is_local_main_process:
                 progress_bar.set_postfix(
                         {
-                            "data_times": f"{t_end_data - t_start_data:.3f}",
-                            "model_times": f"{t_end_model - t_start_model:.3f}",
+                            "vla_load": f"{vla_load_time:.3f}s",
+                            "vlm_load": f"{vlm_load_time:.3f}s",
+                            "vla_fwd": f"{step_metrics['vla_forward_time']:.3f}s",
+                            "vla_fwd_only": f"{step_metrics['vla_forward_only_time']:.3f}s",
+                            "vla_bwd": f"{step_metrics['vla_backward_time']:.3f}s",
+                            "vlm_fwd": f"{step_metrics['vlm_forward_time']:.3f}s",
                         }
                     )
 
@@ -323,9 +350,10 @@ class VLAMTrainer(TrainerUtils):
             if self.completed_steps % self.config.trainer.eval_interval == 0:
                 step_metrics = self.eval_action_model(step_metrics)
 
-            # record metrics
-            step_metrics["data_time"] = t_end_data - t_start_data
-            step_metrics["model_time"] = t_end_model - t_start_model
+            # record metrics with detailed timing
+            step_metrics["vla_load_time"] = vla_load_time
+            step_metrics["vlm_load_time"] = vlm_load_time
+            step_metrics["total_data_time"] = total_data_time
             self._log_metrics(step_metrics)
 
             # save checkpoint
@@ -361,8 +389,36 @@ class VLAMTrainer(TrainerUtils):
             actions = [example["action"] for example in examples]  # label
 
             # Predict actions using the model
+            # Extract action_mask if available (for unified action space)
+            action_mask = None
+            if examples and len(examples) > 0 and "action_mask" in examples[0]:
+                try:
+                    # Safely extract action_mask, handling different formats
+                    masks = []
+                    for ex in examples:
+                        mask = ex["action_mask"]
+                        if isinstance(mask, np.ndarray):
+                            mask = torch.from_numpy(mask).bool()
+                        elif isinstance(mask, list):
+                            mask = torch.tensor(mask, dtype=torch.bool)
+                        elif isinstance(mask, torch.Tensor):
+                            mask = mask.bool()
+                        else:
+                            raise ValueError(f"Unsupported action_mask type: {type(mask)}")
+                        masks.append(mask)
+
+                    if len(masks) > 0:
+                        action_mask = torch.stack(masks)
+                        logger.debug(f"Extracted action_mask with shape: {action_mask.shape}")
+                    else:
+                        action_mask = None
+                except Exception as e:
+                    logger.warning(f"Failed to extract action_mask: {e}")
+                    action_mask = None
+
             output_dict = self.model.predict_action(
-                examples=examples
+                examples=examples,
+                action_mask=action_mask
             )
 
             normalized_actions = output_dict["normalized_actions"]  # B, T, D
@@ -393,25 +449,38 @@ class VLAMTrainer(TrainerUtils):
         with self.accelerator.accumulate(self.model):
             self.optimizer.zero_grad()
 
-            # VLA task forward propagation
+            # VLA task forward propagation with timing
+            t_start_vla_forward = time.perf_counter()
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                output_dict = self.model.forward(batch_vla)
+                output_dict = self.model.forward(batch_vla, return_component_losses=True)
                 action_loss = output_dict["action_loss"]
                 total_loss = action_loss
-            self.accelerator.backward(total_loss)
 
-            
-            pass
-            # VLM task forward propagation
+                # Extract component losses if available
+                component_losses = output_dict.get("component_losses", {})
+            t_end_vla_forward_only = time.perf_counter()
+            vla_forward_only_time = t_end_vla_forward_only - t_start_vla_forward
+
+            # VLA backward with timing
+            t_start_vla_backward = time.perf_counter()
+            self.accelerator.backward(total_loss)
+            t_end_vla_backward = time.perf_counter()
+            vla_backward_time = t_end_vla_backward - t_start_vla_backward
+
+            t_end_vla_forward = time.perf_counter()
+            vla_forward_time = t_end_vla_forward - t_start_vla_forward
+
+
+            # VLM task forward propagation with timing
+            t_start_vlm_forward = time.perf_counter()
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
                 vlm_output = self.model.qwen_vl_interface(**batch_vlm)
                 vlm_loss = vlm_output.loss * self.config.trainer.loss_scale.vlm
-
             self.accelerator.backward(vlm_loss)
+            t_end_vlm_forward = time.perf_counter()
+            vlm_forward_time = t_end_vlm_forward - t_start_vlm_forward
 
-            pass
 
-            
             # gradient clipping
             if self.config.trainer.gradient_clipping is not None:
                 self.accelerator.clip_grad_norm_(self.model.parameters(), self.config.trainer.gradient_clipping)
@@ -424,8 +493,17 @@ class VLAMTrainer(TrainerUtils):
                 {
                     "action_dit_loss": action_loss.item(),
                     "vlm_loss": vlm_loss.item(),
+                    "vla_forward_time": vla_forward_time,
+                    "vla_forward_only_time": vla_forward_only_time,
+                    "vla_backward_time": vla_backward_time,
+                    "vlm_forward_time": vlm_forward_time,
                 }
             )
+
+            # Add component losses to logging
+            if component_losses:
+                for comp_name, comp_loss in component_losses.items():
+                    log_dict[f"action_{comp_name}_loss"] = comp_loss
         return log_dict
 
     def _finalize_training(self):

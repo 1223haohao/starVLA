@@ -81,32 +81,67 @@ def calculate_dataset_statistics(parquet_paths: list[Path]) -> dict:
         parquet_data = pd.read_parquet(parquet_path)
         parquet_data = parquet_data
         all_low_dim_data_list.append(parquet_data)
-    
+
     all_low_dim_data = pd.concat(all_low_dim_data_list, axis=0)
     # Compute dataset statistics
     dataset_statistics = {}
     for le_modality in tqdm(all_low_dim_data.columns, desc="Processing modalities"):
-        print(le_modality)
-        if "task_info" in le_modality:
+        if le_modality.startswith("annotation."):
             continue
         print(f"Computing statistics for {le_modality}...")
-        # 检查数据是否为空或无效
         try:
-            np_data = np.vstack(
-                [np.asarray(x, dtype=np.float32) for x in all_low_dim_data[le_modality]]
-            )
-        except Exception as e:
-            print(f"Warning: Failed to process modality {le_modality} due to error: {e}")
-            continue  
+            # Handle different data shapes, including nested array structures
+            sample_data = all_low_dim_data[le_modality].iloc[0]
 
-        dataset_statistics[le_modality] = {
-            "mean": np.mean(np_data, axis=0).tolist(),
-            "std": np.std(np_data, axis=0).tolist(),
-            "min": np.min(np_data, axis=0).tolist(),
-            "max": np.max(np_data, axis=0).tolist(),
-            "q01": np.quantile(np_data, 0.01, axis=0).tolist(),
-            "q99": np.quantile(np_data, 0.99, axis=0).tolist(),
-        }
+            # Check if this is a nested array structure (common in AgiBot data)
+            if isinstance(sample_data, np.ndarray) and sample_data.dtype == object:
+                # Nested structure: array of arrays (e.g., [array([x,y,z]), array([x,y,z])])
+                # For statistics, we flatten everything
+                flattened_data = []
+                for x in all_low_dim_data[le_modality]:
+                    if isinstance(x, np.ndarray):
+                        # Flatten the entire nested structure
+                        flat = np.concatenate([np.asarray(item, dtype=np.float32).flatten()
+                                             for item in x if isinstance(item, np.ndarray)])
+                        flattened_data.append(flat)
+                    else:
+                        # Fallback for unexpected formats
+                        flattened_data.append(np.array([float(x)], dtype=np.float32))
+                np_data = np.vstack(flattened_data)
+            else:
+                # Try regular processing
+                sample_array = np.asarray(sample_data, dtype=np.float32)
+
+                if sample_array.ndim == 0:
+                    # Scalar data
+                    np_data = np.array([np.asarray(x, dtype=np.float32) for x in all_low_dim_data[le_modality]], dtype=np.float32)
+                    np_data = np_data.reshape(-1, 1)
+                elif sample_array.ndim == 1:
+                    # 1D array data
+                    np_data = np.vstack(
+                        [np.asarray(x, dtype=np.float32) for x in all_low_dim_data[le_modality]]
+                    )
+                else:
+                    # Higher dimensional data - flatten for statistics
+                    flattened_data = []
+                    for x in all_low_dim_data[le_modality]:
+                        arr = np.asarray(x, dtype=np.float32)
+                        flattened_data.append(arr.flatten())
+                    np_data = np.vstack(flattened_data)
+
+            dataset_statistics[le_modality] = {
+                "mean": np.mean(np_data, axis=0).tolist(),
+                "std": np.std(np_data, axis=0).tolist(),
+                "min": np.min(np_data, axis=0).tolist(),
+                "max": np.max(np_data, axis=0).tolist(),
+                "q01": np.quantile(np_data, 0.01, axis=0).tolist(),
+                "q99": np.quantile(np_data, 0.99, axis=0).tolist(),
+            }
+        except Exception as e:
+            print(f"Warning: Failed to compute statistics for {le_modality}: {e}")
+            print(f"Sample data shape: {np.asarray(all_low_dim_data[le_modality].iloc[0]).shape}")
+            # Skip this modality if we can't compute statistics
+            continue
     return dataset_statistics
 
 
@@ -131,7 +166,7 @@ class LeRobotSingleDataset(Dataset):
         video_backend: str = "decord",
         video_backend_kwargs: dict | None = None,
         transforms: ComposedModalityTransform | None = None,
-        delete_pause_frame: bool = False,
+        delete_pause_frame: bool = True,
         data_cfg = None,
         **kwargs,
     ):
@@ -604,6 +639,147 @@ class LeRobotSingleDataset(Dataset):
             
             if x_data is not None and y_data is not None and z_data is not None:
                 delta_position_values = np.column_stack((x_data, y_data, z_data)).tolist()
+
+        # Try galaxea robot end-effector pose using modality metadata
+        if delta_position_values is None:
+            bimanual_position_keys = ['aligned_left_ee_pose_x', 'aligned_left_ee_pose_y', 'aligned_left_ee_pose_z',
+                                     'aligned_right_ee_pose_x', 'aligned_right_ee_pose_y', 'aligned_right_ee_pose_z']
+            if all(f"action.{key}" in action_keys for key in bimanual_position_keys):
+                try:
+                    le_action_cfg = self.lerobot_modality_meta.action
+                    left_x_data, left_y_data, left_z_data = None, None, None
+                    right_x_data, right_y_data, right_z_data = None, None, None
+
+                    # Extract left arm data
+                    for coord_key in ['aligned_left_ee_pose_x', 'aligned_left_ee_pose_y', 'aligned_left_ee_pose_z']:
+                        if coord_key in le_action_cfg:
+                            le_key = le_action_cfg[coord_key].original_key or coord_key
+                            if le_key in data.columns:
+                                data_array = np.stack(data[le_key])
+                                le_indices = np.arange(le_action_cfg[coord_key].start, le_action_cfg[coord_key].end)
+                                coord_data = data_array[:, le_indices].flatten()
+                                if coord_key == 'aligned_left_ee_pose_x':
+                                    left_x_data = coord_data
+                                elif coord_key == 'aligned_left_ee_pose_y':
+                                    left_y_data = coord_data
+                                elif coord_key == 'aligned_left_ee_pose_z':
+                                    left_z_data = coord_data
+
+                    # Extract right arm data
+                    for coord_key in ['aligned_right_ee_pose_x', 'aligned_right_ee_pose_y', 'aligned_right_ee_pose_z']:
+                        if coord_key in le_action_cfg:
+                            le_key = le_action_cfg[coord_key].original_key or coord_key
+                            if le_key in data.columns:
+                                data_array = np.stack(data[le_key])
+                                le_indices = np.arange(le_action_cfg[coord_key].start, le_action_cfg[coord_key].end)
+                                coord_data = data_array[:, le_indices].flatten()
+                                if coord_key == 'aligned_right_ee_pose_x':
+                                    right_x_data = coord_data
+                                elif coord_key == 'aligned_right_ee_pose_y':
+                                    right_y_data = coord_data
+                                elif coord_key == 'aligned_right_ee_pose_z':
+                                    right_z_data = coord_data
+
+                    # Combine position data if all components are available
+                    if all([left_x_data is not None, left_y_data is not None, left_z_data is not None,
+                           right_x_data is not None, right_y_data is not None, right_z_data is not None]):
+                        left_positions = np.column_stack((left_x_data, left_y_data, left_z_data))
+                        right_positions = np.column_stack((right_x_data, right_y_data, right_z_data))
+                        # Use the maximum absolute change across both arms for each timestep
+                        delta_position_values = np.maximum(np.abs(np.diff(left_positions, axis=0, prepend=left_positions[0:1])),
+                                                         np.abs(np.diff(right_positions, axis=0, prepend=right_positions[0:1]))).tolist()
+                except Exception:
+                    pass  # Fall through to hardcoded approach
+
+        # Try AgiBot aligned end-effector pose using modality metadata
+        if delta_position_values is None:
+            agibot_position_keys = ['aligned_left_ee_x', 'aligned_left_ee_y', 'aligned_left_ee_z',
+                                   'aligned_right_ee_x', 'aligned_right_ee_y', 'aligned_right_ee_z']
+            if all(f"action.{key}" in action_keys for key in agibot_position_keys):
+                try:
+                    le_action_cfg = self.lerobot_modality_meta.action
+                    left_x_data, left_y_data, left_z_data = None, None, None
+                    right_x_data, right_y_data, right_z_data = None, None, None
+
+                    # Extract left arm data
+                    for coord_key in ['aligned_left_ee_x', 'aligned_left_ee_y', 'aligned_left_ee_z']:
+                        if coord_key in le_action_cfg:
+                            le_key = le_action_cfg[coord_key].original_key or coord_key
+                            if le_key in data.columns:
+                                # Handle nested array structures for AgiBot
+                                if "end.aligned" in le_key:
+                                    # This is a nested structure, use our custom extraction logic
+                                    raw_data = data[le_key].values
+                                    extracted_data = []
+                                    for item in raw_data:
+                                        if isinstance(item, np.ndarray) and len(item) > 0:
+                                            # For aligned_left_ee_x, outer_idx should be 0 (left arm)
+                                            outer_idx = 0 if 'left' in coord_key else 1
+                                            if isinstance(item[outer_idx], np.ndarray):
+                                                arm_data = item[outer_idx]
+                                                extracted_data.append(arm_data[0])  # Take first element (x/y/z)
+                                            else:
+                                                extracted_data.append(0.0)
+                                        else:
+                                            extracted_data.append(0.0)
+                                    coord_data = np.array(extracted_data)
+                                else:
+                                    data_array = np.stack(data[le_key])
+                                    le_indices = np.arange(le_action_cfg[coord_key].start, le_action_cfg[coord_key].end)
+                                    coord_data = data_array[:, le_indices].flatten()
+
+                                if coord_key == 'aligned_left_ee_x':
+                                    left_x_data = coord_data
+                                elif coord_key == 'aligned_left_ee_y':
+                                    left_y_data = coord_data
+                                elif coord_key == 'aligned_left_ee_z':
+                                    left_z_data = coord_data
+
+                    # Extract right arm data
+                    for coord_key in ['aligned_right_ee_x', 'aligned_right_ee_y', 'aligned_right_ee_z']:
+                        if coord_key in le_action_cfg:
+                            le_key = le_action_cfg[coord_key].original_key or coord_key
+                            if le_key in data.columns:
+                                # Handle nested array structures for AgiBot
+                                if "end.aligned" in le_key:
+                                    # This is a nested structure, use our custom extraction logic
+                                    raw_data = data[le_key].values
+                                    extracted_data = []
+                                    for item in raw_data:
+                                        if isinstance(item, np.ndarray) and len(item) > 1:
+                                            # For aligned_right_ee_x, outer_idx should be 1 (right arm)
+                                            if isinstance(item[1], np.ndarray):
+                                                arm_data = item[1]
+                                                extracted_data.append(arm_data[0])  # Take first element (x/y/z)
+                                            else:
+                                                extracted_data.append(0.0)
+                                        else:
+                                            extracted_data.append(0.0)
+                                    coord_data = np.array(extracted_data)
+                                else:
+                                    data_array = np.stack(data[le_key])
+                                    le_indices = np.arange(le_action_cfg[coord_key].start, le_action_cfg[coord_key].end)
+                                    coord_data = data_array[:, le_indices].flatten()
+
+                                if coord_key == 'aligned_right_ee_x':
+                                    right_x_data = coord_data
+                                elif coord_key == 'aligned_right_ee_y':
+                                    right_y_data = coord_data
+                                elif coord_key == 'aligned_right_ee_z':
+                                    right_z_data = coord_data
+
+                    # Combine position data if all components are available
+                    if all([left_x_data is not None, left_y_data is not None, left_z_data is not None,
+                           right_x_data is not None, right_y_data is not None, right_z_data is not None]):
+                        left_positions = np.column_stack((left_x_data, left_y_data, left_z_data))
+                        right_positions = np.column_stack((right_x_data, right_y_data, right_z_data))
+                        # Use the maximum absolute change across both arms for each timestep
+                        delta_position_values = np.maximum(np.abs(np.diff(left_positions, axis=0, prepend=left_positions[0:1])),
+                                                         np.abs(np.diff(right_positions, axis=0, prepend=right_positions[0:1]))).tolist()
+                except Exception as e:
+                    print(f"Warning: Failed to extract AgiBot position data: {e}")
+                    pass  # Fall through to hardcoded approach
+
         
         if delta_position_values is None:
             # Fallback to the old hardcoded approach if metadata approach fails
@@ -636,6 +812,74 @@ class LeRobotSingleDataset(Dataset):
                             break
                 except Exception:
                     continue
+
+        # Try bimanual robot gripper using modality metadata
+        if gripper_values is None:
+            bimanual_gripper_keys = ['left_gripper', 'right_gripper']
+            if all(f"action.{key}" in action_keys for key in bimanual_gripper_keys):
+                try:
+                    le_action_cfg = self.lerobot_modality_meta.action
+                    left_gripper_data, right_gripper_data = None, None
+
+                    # Extract left gripper data
+                    if 'left_gripper' in le_action_cfg:
+                        le_key = le_action_cfg['left_gripper'].original_key or 'left_gripper'
+                        if le_key in data.columns:
+                            data_array = np.stack(data[le_key])
+                            left_gripper_data = data_array.flatten()
+
+                    # Extract right gripper data
+                    if 'right_gripper' in le_action_cfg:
+                        le_key = le_action_cfg['right_gripper'].original_key or 'right_gripper'
+                        if le_key in data.columns:
+                            data_array = np.stack(data[le_key])
+                            right_gripper_data = data_array.flatten()
+
+                    # Combine gripper data if both are available
+                    if left_gripper_data is not None and right_gripper_data is not None:
+                        # For bimanual robots, consider gripper change if either gripper changes
+                        # Use a combined representation: 1 if either gripper changes, 0 otherwise
+                        left_changes = np.abs(np.diff(left_gripper_data, prepend=left_gripper_data[0]))
+                        right_changes = np.abs(np.diff(right_gripper_data, prepend=right_gripper_data[0]))
+                        combined_changes = np.maximum(left_changes, right_changes)
+                        gripper_values = (combined_changes > 1e-6).astype(float).tolist()
+                except Exception:
+                    pass  # Fall through to hardcoded approach
+
+        # Try AgiBot effector (gripper) using modality metadata
+        if gripper_values is None:
+            agibot_effector_keys = ['left_effector', 'right_effector']
+            if all(f"action.{key}" in action_keys for key in agibot_effector_keys):
+                try:
+                    le_action_cfg = self.lerobot_modality_meta.action
+                    left_effector_data, right_effector_data = None, None
+
+                    # Extract left effector data
+                    if 'left_effector' in le_action_cfg:
+                        le_key = le_action_cfg['left_effector'].original_key or 'left_effector'
+                        if le_key in data.columns:
+                            data_array = np.stack(data[le_key])
+                            left_effector_data = data_array.flatten()
+
+                    # Extract right effector data
+                    if 'right_effector' in le_action_cfg:
+                        le_key = le_action_cfg['right_effector'].original_key or 'right_effector'
+                        if le_key in data.columns:
+                            data_array = np.stack(data[le_key])
+                            right_effector_data = data_array.flatten()
+
+                    # Combine effector data if both are available
+                    if left_effector_data is not None and right_effector_data is not None:
+                        # For bimanual robots, consider effector change if either effector changes
+                        # Use a combined representation: 1 if either effector changes, 0 otherwise
+                        left_changes = np.abs(np.diff(left_effector_data, prepend=left_effector_data[0]))
+                        right_changes = np.abs(np.diff(right_effector_data, prepend=right_effector_data[0]))
+                        combined_changes = np.maximum(left_changes, right_changes)
+                        gripper_values = (combined_changes > 1e-6).astype(float).tolist()
+                except Exception as e:
+                    print(f"Warning: Failed to extract AgiBot effector data: {e}")
+                    pass  # Fall through to hardcoded approach
+
         
         if gripper_values is None:
             # Fallback to the old hardcoded approach if metadata approach fails
@@ -653,7 +897,7 @@ class LeRobotSingleDataset(Dataset):
         The keys are the modality names, and the values are the keys for each modality.
         See property `modality_keys` for the expected format.
         """
-        modality_keys = defaultdict(list)
+        modality_keys = {}
         for modality, config in self.modality_configs.items():
             modality_keys[modality] = config.modality_keys
         return modality_keys
@@ -1042,13 +1286,58 @@ class LeRobotSingleDataset(Dataset):
         # Get the data array, shape: (T, D)
         assert self.curr_traj_data is not None, f"No data found for {trajectory_id=}"
         assert le_key in self.curr_traj_data.columns, f"No {le_key} found in {trajectory_id=}"
-        data_array: np.ndarray = np.stack(self.curr_traj_data[le_key])  # type: ignore
+
+        # Handle nested array structures (like action.end.aligned_position and observation.state.end_position)
+        if "end.aligned" in le_key or ("observation.state.end_" in le_key and le_key != "observation.state.end"):
+            # For nested structures like action.end.aligned_position/orientation
+            # Each element is an array of arrays, need to handle carefully
+            raw_data = self.curr_traj_data[le_key].values
+
+            # Check the structure of the first element
+            first_elem = raw_data[0]
+            if isinstance(first_elem, np.ndarray) and len(first_elem) > 0 and isinstance(first_elem[0], np.ndarray):
+                # This is a nested structure: array of arrays
+                # For action.end.aligned_position: [array([x,y,z]), array([x,y,z])]
+                # We need to extract specific elements based on indices
+
+                # Get the indices for extraction
+                outer_idx = getattr(le_state_or_action_cfg[key], 'outer_idx', 0)  # Which arm (0=left, 1=right)
+                inner_start = le_state_or_action_cfg[key].start
+                inner_end = le_state_or_action_cfg[key].end
+
+                # Extract the specific component from each timestep
+                extracted_data = []
+                for item in raw_data:
+                    if isinstance(item, np.ndarray) and len(item) > outer_idx:
+                        arm_data = item[outer_idx]  # Get the specific arm data
+                        if isinstance(arm_data, np.ndarray) and len(arm_data) >= inner_end:
+                            component = arm_data[inner_start:inner_end]  # Extract specific component(s)
+                            extracted_data.append(component)
+                        else:
+                            extracted_data.append(np.zeros(inner_end - inner_start))
+                    else:
+                        extracted_data.append(np.zeros(inner_end - inner_start))
+
+                data_array = np.stack(extracted_data)
+            else:
+                # Fallback to regular processing
+                data_array: np.ndarray = np.stack(raw_data)
+        else:
+            # Regular processing for non-nested structures
+            data_array: np.ndarray = np.stack(self.curr_traj_data[le_key])  # type: ignore
+
+        if "gripper" in le_key and data_array.ndim == 1:
+            data_array = data_array.reshape(-1, 1)
         assert data_array.ndim == 2, f"Expected 2D array, got key {le_key} is{data_array.shape} array"
-        le_indices = np.arange(
-            le_state_or_action_cfg[key].start,
-            le_state_or_action_cfg[key].end,
-        )
-        data_array = data_array[:, le_indices]
+
+        # For nested structures, we already extracted the specific components above
+        # For regular structures, apply the normal indexing
+        if "end.aligned" not in le_key and not ("observation.state.end_" in le_key and le_key != "observation.state.end"):
+            le_indices = np.arange(
+                le_state_or_action_cfg[key].start,
+                le_state_or_action_cfg[key].end,
+            )
+            data_array = data_array[:, le_indices]
         # Get the state or action configuration
         state_or_action_cfg = getattr(self.metadata.modalities, modality)[key]
 
@@ -1673,28 +1962,36 @@ class LeRobotMixtureDataset(Dataset):
                 
                 # Get language and action data
                 language = data[dataset.modality_keys["language"][0]][0]
-                action = []
-                for action_key in dataset.modality_keys["action"]:
-                    action.append(data[action_key])
-                action = np.concatenate(action, axis=1).astype(np.float16)
 
-                state = []
-                for state_key in dataset.modality_keys["state"]:
-                    state.append(data[state_key])
-                state = np.concatenate(state, axis=1).astype(np.float16)
-                
+                if "action.unified_mask" in data.keys():
+                    action = data["action.unified"]
+                    mask = data["action.unified_mask"]
+                else:
+                    action = []
+                    for action_key in dataset.modality_keys["action"]:
+                        action.append(data[action_key])
+                    action = np.concatenate(action, axis=1).astype(np.float16)
+                    mask = np.ones(action.shape[1], dtype=bool)
+
+                # Get state data if available (for unified action space, use the first timestep state)
                 state = None
-                
-                if self.data_cfg is not None and self.data_cfg.get("include_state", False) not in ["False", False]:
-                    
-                    state = []
+                if "state" in dataset.modality_keys and len(dataset.modality_keys["state"]) > 0:
+                    state_list = []
                     for state_key in dataset.modality_keys["state"]:
-                        state.append(data[state_key])
-                    state = np.concatenate(state, axis=1).astype(np.float16)
-                    # prim_images
-                    return dict(action=action, image=all_images, lang=language, state=state)
+                        if state_key in data:
+                            state_data = data[state_key]
+                            # Take first timestep only for state observation
+                            if len(state_data.shape) > 1:
+                                state_list.append(state_data[0:1])  # Keep dim for concatenation
+                            else:
+                                state_list.append(state_data.reshape(1, -1))
+                    if state_list:
+                        state = np.concatenate(state_list, axis=1).astype(np.float16)
 
-                return dict(action=action, image=all_images, lang=language)
+                result = dict(action=action, mask=mask, image=all_images, lang=language)
+                if state is not None:
+                    result["state"] = state
+                return result
                 
             except Exception as e:
                 last_exception = e
@@ -1943,6 +2240,7 @@ class LeRobotMixtureDataset(Dataset):
                 "percentile_mixing_method": The method to mix the percentiles, either "weighted_average" or "min_max".
                     weighted_average: Use the weighted average of the percentiles using the weight used in sampling the datasets.
                     min_max: Use the min of the 1st percentile and max of the 99th percentile.
+                "disable_merging": If True, each dataset keeps its own normalization statistics (recommended for unified action space).
         """
         # If cached path is provided, try to load and apply
         if cached_statistics_path is not None:
@@ -1954,6 +2252,19 @@ class LeRobotMixtureDataset(Dataset):
                 print(f"Failed to load cached statistics: {e}")
                 print("Falling back to computing statistics from scratch...")
 
+        # Check if metadata merging should be disabled (each dataset keeps its own statistics)
+        disable_merging = metadata_config.get("disable_merging", False)
+
+        if disable_merging:
+            print("INFO: Metadata merging is disabled. Each dataset will use its own normalization statistics.")
+            print("      This is recommended for unified action space with heterogeneous robots.")
+            # Each dataset keeps its own metadata - no merging
+            self.tag = EmbodimentTag.NEW_EMBODIMENT.value
+            self.merged_metadata: dict[str, DatasetMetadata] = {}
+            # No-op: datasets already have their own metadata set
+            return
+
+        # Original merging logic (for backward compatibility)
         self.tag = EmbodimentTag.NEW_EMBODIMENT.value
         self.merged_metadata: dict[str, DatasetMetadata] = {}
         # Group metadata by tag

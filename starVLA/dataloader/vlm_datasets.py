@@ -8,6 +8,7 @@ import time
 import math
 import itertools
 import ast
+import warnings
 from dataclasses import dataclass
 from typing import Dict, Optional, Sequence, List, Tuple
 from io import BytesIO
@@ -21,8 +22,20 @@ from PIL import Image
 from decord import VideoReader
 import transformers
 from omegaconf import OmegaConf
+
+# Suppress urllib3 InsecureRequestWarning for internal endpoints
+warnings.filterwarnings("ignore", message=".*InsecureRequestWarning.*")
 from starVLA.dataloader.qwenvl_llavajson.qwen_data_config import data_list
 from starVLA.dataloader.qwenvl_llavajson.rope2d import get_rope_index_25, get_rope_index_2
+
+# Ceph storage imports
+try:
+    import boto3
+    from botocore.config import Config
+    CEPH_AVAILABLE = True
+except ImportError:
+    CEPH_AVAILABLE = False
+    print("Warning: boto3 not available, Ceph storage support disabled")
 
 IGNORE_INDEX = -100
 IMAGE_TOKEN_INDEX = 151655
@@ -39,8 +52,134 @@ def rank0_print(*args):
 
 
 def read_jsonl(path):
+    """
+    Read JSONL file (one JSON object per line) or JSON array file.
+    Automatically detects the format and handles both cases.
+    """
     with open(path, "r") as f:
-        return [json.loads(line) for line in f]
+        # Peek at the first character to detect format
+        first_char = f.read(1)
+        f.seek(0)  # Reset file pointer
+        
+        if first_char == '[':
+            # JSON array format - load entire file as JSON
+            try:
+                return json.load(f)
+            except json.JSONDecodeError as e:
+                rank0_print(f"Error: Failed to parse JSON array from {path}: {e}")
+                raise
+        else:
+            # JSONL format - one JSON object per line
+            result = []
+            for line_num, line in enumerate(f, 1):
+                line = line.strip()
+                if not line:  # Skip empty lines
+                    continue
+                try:
+                    result.append(json.loads(line))
+                except json.JSONDecodeError as e:
+                    rank0_print(f"Warning: Failed to parse JSON at line {line_num} in {path}: {e}")
+                    rank0_print(f"Line content: {line[:100]}...")  # Print first 100 chars
+                    continue
+            return result
+
+
+# ============================================================================
+# Ceph Storage Client (moved here for better code organization)
+# ============================================================================
+
+class CephStorageClient:
+    """Ceph storage client for reading data from Ceph"""
+
+    def __init__(self, bucket, endpoint, access_key, secret_key, verify_ssl=True):
+        if not CEPH_AVAILABLE:
+            raise ImportError("boto3 is required for Ceph storage support")
+
+        self.bucket = bucket
+        self.endpoint = endpoint
+        self.access_key = access_key
+        self.secret_key = secret_key
+        self.verify_ssl = verify_ssl
+        self._client = None
+
+    def _normalize_endpoint(self, url: str) -> str:
+        if url.startswith("http://") or url.startswith("https://"):
+            return url
+        return f"https://{url}"
+
+    def get_client(self):
+        if self._client is None:
+            self._client = boto3.client(
+                "s3",
+                endpoint_url=self._normalize_endpoint(self.endpoint),
+                aws_access_key_id=self.access_key,
+                aws_secret_access_key=self.secret_key,
+                verify=self.verify_ssl,
+                config=Config(s3={"addressing_style": "path"}),
+            )
+        return self._client
+
+    def read_json(self, key: str):
+        """Read JSON file from Ceph"""
+        client = self.get_client()
+        response = client.get_object(Bucket=self.bucket, Key=key)
+        content = response["Body"].read()
+        return json.loads(content.decode("utf-8"))
+
+    def read_file_bytes(self, key: str) -> bytes:
+        """Read file as bytes from Ceph"""
+        client = self.get_client()
+        response = client.get_object(Bucket=self.bucket, Key=key)
+        return response["Body"].read()
+
+
+def read_jsonl_ceph(ceph_config, path):
+    """
+    Read JSONL file from Ceph storage
+    """
+    verify_ssl = ceph_config.get("verify_ssl", True)
+    client = CephStorageClient(
+        bucket=ceph_config["bucket"],
+        endpoint=ceph_config["endpoint"],
+        access_key=ceph_config["access_key"],
+        secret_key=ceph_config["secret_key"],
+        verify_ssl=verify_ssl
+    )
+
+    content = client.read_file_bytes(path)
+    lines = content.decode("utf-8").strip().split('\n')
+
+    result = []
+    for line_num, line in enumerate(lines, 1):
+        line = line.strip()
+        if not line:  # Skip empty lines
+            continue
+        try:
+            result.append(json.loads(line))
+        except json.JSONDecodeError as e:
+            rank0_print(f"Warning: Failed to parse JSON at line {line_num} in {path}: {e}")
+            rank0_print(f"Line content: {line[:100]}...")  # Print first 100 chars
+
+    return result
+
+
+def read_json_ceph(ceph_config, path):
+    """
+    Read JSON file from Ceph storage
+    """
+    verify_ssl = ceph_config.get("verify_ssl", True)
+    client = CephStorageClient(
+        bucket=ceph_config["bucket"],
+        endpoint=ceph_config["endpoint"],
+        access_key=ceph_config["access_key"],
+        secret_key=ceph_config["secret_key"],
+        verify_ssl=verify_ssl
+    )
+
+    return client.read_json(path)
+
+
+# ============================================================================
 
 
 def preprocess_qwen_2_visual(
@@ -49,7 +188,8 @@ def preprocess_qwen_2_visual(
     grid_thw: List = [],
     visual_type: str = "image",
 ) -> Dict:
-    roles = {"human": "user", "gpt": "assistant"}
+    # Support both "human"/"gpt" and "user"/"assistant" formats
+    roles = {"human": "user", "gpt": "assistant", "user": "user", "assistant": "assistant"}
     system_message = "You are a helpful assistant."
     if visual_type not in ["image", "video"]:
         raise ValueError("visual_type must be either 'image' or 'video'")
@@ -62,11 +202,18 @@ def preprocess_qwen_2_visual(
     input_ids, targets = [], []
 
     for i, source in enumerate(sources):
+        if not source:  # Skip empty conversations
+            continue
         try:
-            if roles[source[0]["from"]] != roles["human"]:
-                source = source[1:]
-        except:
-            print(sources)
+            first_role = source[0].get("from", source[0].get("role", ""))
+            if roles.get(first_role, first_role) != "user":
+                source = source[1:]  # Skip the first turn
+                if not source:  # If no turns left after skipping, skip this conversation
+                    continue
+        except (IndexError, KeyError, TypeError) as e:
+            # Skip invalid conversation format
+            rank0_print(f"Warning: Invalid conversation format at index {i}: {e}")
+            continue
 
         input_id, target = [], []
 
@@ -134,7 +281,7 @@ class LazySupervisedDataset(Dataset):
         self.video_max_total_pixels = getattr(data_args, "video_max_total_pixels", 1664 * 28 * 28)
         self.video_min_total_pixels = getattr(data_args, "video_min_total_pixels", 256 * 28 * 28)
         self.model_type = data_args.model_type
-        if data_args.model_type == "qwen2.5vl":
+        if data_args.model_type == "qwen2.5vl" or data_args.model_type == "qwen3vl":
             self.get_rope_index = get_rope_index_25
         else:
             self.get_rope_index = get_rope_index_2
@@ -142,22 +289,52 @@ class LazySupervisedDataset(Dataset):
         list_data_dict = []
 
         for data in dataset_list:
-            file_format = data["annotation_path"].split(".")[-1]
-            if file_format == "jsonl":
-                annotations = read_jsonl(data["annotation_path"])
+            # Check if this is a Ceph dataset
+            storage_type = data.get("storage_type", "local")
+            ceph_config = data.get("ceph_config", None)
+
+            if storage_type == "ceph" and ceph_config:
+                # Read from Ceph storage
+                file_format = data["annotation_path"].split(".")[-1]
+                if file_format == "jsonl":
+                    annotations = read_jsonl_ceph(ceph_config, data["annotation_path"])
+                else:
+                    annotations = read_json_ceph(ceph_config, data["annotation_path"])
+                rank0_print(f"Loaded dataset from Ceph: {data['annotation_path']}")
             else:
-                annotations = json.load(open(data["annotation_path"], "r"))
+                # Read from local storage
+                file_format = data["annotation_path"].split(".")[-1]
+                if file_format == "jsonl":
+                    annotations = read_jsonl(data["annotation_path"])
+                else:
+                    annotations = json.load(open(data["annotation_path"], "r"))
+
             sampling_rate = data.get("sampling_rate", 1.0)
             if sampling_rate < 1.0:
                 annotations = random.sample(annotations, int(len(annotations) * sampling_rate))
                 print(f"sampling {len(annotations)} examples from dataset {data}")
             else:
                 rank0_print(f"dataset name: {data}")
+
+            # Store ceph config in annotations for later use
+            if storage_type == "ceph" and ceph_config:
+                for ann in annotations:
+                    ann["storage_type"] = "ceph"
+                    ann["ceph_config"] = ceph_config
+            else:
+                for ann in annotations:
+                    ann["storage_type"] = "local"
+
+            # for ann in annotations:
+            #     if data["data_path"] != "":
+            #         ann["data_path"] = data["data_path"]
+            #     elif "raw_data" in ann.keys():
+            #         ann["data_path"] = ann["raw_data"]["data_root"]
             for ann in annotations:
-                if data["data_path"] != "":
-                    ann["data_path"] = data["data_path"]
-                elif "raw_data" in ann.keys():
-                    ann["data_path"] = ann["raw_data"]["data_root"]
+                ann["data_path"] = data["data_path"]
+                if "/data/3D" in ann["image"]:
+                    ann["image"] = ann["image"].replace("/data/linweifeng/data/3D", "/data/linweifeng/data/3d_data")
+
             list_data_dict += annotations
 
         list_data_dict = self.pre_filter_long_case(list_data_dict, max_words=tokenizer.max_len_single_sentence)
@@ -216,9 +393,26 @@ class LazySupervisedDataset(Dataset):
             print("No pre-calculated length available.")
             return np.array([1] * len(self.list_data_dict))
 
-    def process_image_unified(self, image_file):
+    def process_image_unified(self, image_file, storage_type="local", ceph_config=None):
         processor = copy.deepcopy(self.data_args.image_processor)
-        image = Image.open(image_file).convert("RGB")
+
+        # Load image based on storage type
+        if storage_type == "ceph" and ceph_config:
+            # Read from Ceph storage
+            verify_ssl = ceph_config.get("verify_ssl", True)
+            client = CephStorageClient(
+                bucket=ceph_config["bucket"],
+                endpoint=ceph_config["endpoint"],
+                access_key=ceph_config["access_key"],
+                secret_key=ceph_config["secret_key"],
+                verify_ssl=verify_ssl
+            )
+            image_bytes = client.read_file_bytes(image_file)
+            image = Image.open(BytesIO(image_bytes)).convert("RGB")
+        else:
+            # Read from local storage
+            image = Image.open(image_file).convert("RGB")
+
         # if fix image size?
         if getattr(self.data_args, "fix_image_size", None) is not None:
             image = image.resize(
@@ -261,6 +455,46 @@ class LazySupervisedDataset(Dataset):
         second_per_grid_ts = [self.data_args.image_processor.temporal_patch_size / fps] * len(grid_thw)
         return video_tensor, grid_thw, second_per_grid_ts
 
+    def _ensure_visual_tags_in_conversations(self, sources, num_visuals, visual_type="image"):
+        """
+        Ensure that visual tags (<image> or <video>) exist in conversations.
+        
+        Some datasets have image/video files but don't include the <image>/<video> tag
+        in the conversation text. This method adds the missing tags to the first user message.
+        
+        Args:
+            sources: List of conversations, each conversation is a list of turns
+            num_visuals: Number of visual files (images or videos)
+            visual_type: "image" or "video"
+        
+        Returns:
+            Modified sources with visual tags added if missing
+        """
+        visual_tag = f"<{visual_type}>"
+        
+        for conversation in sources:
+            # Count existing visual tags in all turns
+            existing_tags = 0
+            for turn in conversation:
+                content = turn.get("value", "") or turn.get("content", "")
+                existing_tags += content.count(visual_tag)
+            
+            # If we have fewer tags than visuals, add the missing ones
+            if existing_tags < num_visuals:
+                missing_tags = num_visuals - existing_tags
+                # Find the first user/human turn and prepend the missing tags
+                for turn in conversation:
+                    role = turn.get("from", "") or turn.get("role", "")
+                    if role in ["human", "user"]:
+                        content_key = "value" if "value" in turn else "content"
+                        original_content = turn.get(content_key, "")
+                        # Prepend missing visual tags
+                        visual_prefix = (visual_tag + "\n") * missing_tags
+                        turn[content_key] = visual_prefix + original_content
+                        break
+        
+        return sources
+
     def __getitem__(self, i) -> Dict[str, torch.Tensor]:
         num_base_retries = 3
         num_final_retries = 30
@@ -302,22 +536,25 @@ class LazySupervisedDataset(Dataset):
             sources = [sources]
         assert len(sources) == 1, "Don't know why it is wrapped to a list"  # FIXME
         video = None
-        if "images" in sources[0] and len(sources[0]["images"]):
+        if ("images" in sources[0] and len(sources[0]["images"])) or ("image" in sources[0] and len(sources[0]["image"])):
             image_folder = self.list_data_dict[i]["data_path"]
-            image_file = self.list_data_dict[i]["images"]
+            storage_type = self.list_data_dict[i].get("storage_type", "local")
+            ceph_config = self.list_data_dict[i].get("ceph_config", None)
+
+            image_file = self.list_data_dict[i]["images"] if "images" in sources[0] else self.list_data_dict[i]["image"]
             if isinstance(image_file, List):
                 if len(image_file) > 1:
                     image_file = [os.path.join(image_folder, file) for file in image_file]
-                    results = [self.process_image_unified(file) for file in image_file]
+                    results = [self.process_image_unified(file, storage_type, ceph_config) for file in image_file]
                     image, grid_thw = zip(*results)
                 else:
                     image_file = image_file[0]
                     image_file = os.path.join(image_folder, image_file)
-                    image, grid_thw = self.process_image_unified(image_file)
+                    image, grid_thw = self.process_image_unified(image_file, storage_type, ceph_config)
                     image = [image]
             else:
                 image_file = os.path.join(image_folder, image_file)
-                image, grid_thw = self.process_image_unified(image_file)
+                image, grid_thw = self.process_image_unified(image_file, storage_type, ceph_config)
                 image = [image]
             grid_thw_merged = copy.deepcopy(grid_thw)
             if not isinstance(grid_thw, Sequence):
@@ -327,6 +564,12 @@ class LazySupervisedDataset(Dataset):
                 merged_thw.prod() // self.data_args.image_processor.merge_size**2 for merged_thw in grid_thw_merged
             ]
             sources = copy.deepcopy([e["conversations"] for e in sources])
+            
+            # Ensure <image> tag exists in conversations when we have image data
+            # Some datasets don't include <image> tag in the conversation but have image files
+            num_images = len(image)
+            sources = self._ensure_visual_tags_in_conversations(sources, num_images, visual_type="image")
+            
             data_dict = preprocess_qwen_2_visual(sources, self.tokenizer, grid_thw=grid_thw_merged, visual_type="image")
             position_ids, _ = self.get_rope_index(
                 self.data_args.image_processor.merge_size,
@@ -358,6 +601,11 @@ class LazySupervisedDataset(Dataset):
                 merged_thw.prod() // self.data_args.image_processor.merge_size**2 for merged_thw in grid_thw_merged
             ]
             sources = copy.deepcopy([e["conversations"] for e in sources])
+            
+            # Ensure <video> tag exists in conversations when we have video data
+            num_videos = len(video)
+            sources = self._ensure_visual_tags_in_conversations(sources, num_videos, visual_type="video")
+            
             data_dict = preprocess_qwen_2_visual(sources, self.tokenizer, grid_thw=grid_thw_merged, visual_type="video")
             position_ids, _ = self.get_rope_index(
                 self.data_args.image_processor.merge_size,
@@ -377,7 +625,7 @@ class LazySupervisedDataset(Dataset):
                 labels=data_dict["labels"][0],
                 position_ids=position_ids,
             )
-        if "images" in self.list_data_dict[i]:
+        if "images" in self.list_data_dict[i] or "image" in self.list_data_dict[i]:
             data_dict["pixel_values"] = image
             data_dict["image_grid_thw"] = grid_thw
         # video exist in the data
@@ -408,6 +656,25 @@ def pad_and_cat(tensor_list):
     return stacked_tensor
 
 
+def pad_sequence_with_side(sequences, batch_first=True, padding_value=0, padding_side="right"):
+    """Pad sequences with support for padding_side (compatible with older PyTorch versions)."""
+    max_len = max(seq.size(0) for seq in sequences)
+    padded_sequences = []
+    for seq in sequences:
+        pad_len = max_len - seq.size(0)
+        if pad_len > 0:
+            padding = torch.full((pad_len,), padding_value, dtype=seq.dtype, device=seq.device)
+            if padding_side == "left":
+                seq = torch.cat([padding, seq], dim=0)
+            else:
+                seq = torch.cat([seq, padding], dim=0)
+        padded_sequences.append(seq)
+    if batch_first:
+        return torch.stack(padded_sequences, dim=0)
+    else:
+        return torch.stack(padded_sequences, dim=1)
+
+
 @dataclass
 class DataCollatorForSupervisedDataset(object):
     """Collate examples for supervised fine-tuning."""
@@ -418,13 +685,13 @@ class DataCollatorForSupervisedDataset(object):
         input_ids, labels, position_ids = tuple(
             [instance[key] for instance in instances] for key in ("input_ids", "labels", "position_ids")
         )
-        input_ids = torch.nn.utils.rnn.pad_sequence(
+        input_ids = pad_sequence_with_side(
             input_ids,
             batch_first=True,
             padding_value=self.tokenizer.pad_token_id,
             padding_side=self.tokenizer.padding_side,
         )
-        labels = torch.nn.utils.rnn.pad_sequence(
+        labels = pad_sequence_with_side(
             labels, batch_first=True, padding_value=IGNORE_INDEX, padding_side=self.tokenizer.padding_side
         )
         position_ids = pad_and_cat(position_ids)
@@ -560,16 +827,19 @@ def make_supervised_data_module(tokenizer: transformers.PreTrainedTokenizer, dat
 
 def make_vlm_dataloader(cfg):
     data_args = cfg.datasets.vlm_data
-    image_processor = AutoProcessor.from_pretrained(
+    
+    # Use AutoProcessor to get both image_processor and tokenizer
+    # This ensures the tokenizer has correct vision tokens (e.g., <|vision_start|>, <|image_pad|>, <|vision_end|>)
+    # Using AutoTokenizer separately may result in mismatched token IDs for vision tokens
+    processor = AutoProcessor.from_pretrained(
         cfg.framework.qwenvl.base_vlm,
-    ).image_processor
-
-    tokenizer = transformers.AutoTokenizer.from_pretrained(
-        cfg.framework.qwenvl.base_vlm,
-        model_max_length=data_args.model_max_length,
-        padding_side="left",  # flash Attention version of Qwen2.5_VL. Make sure to  call `tokenizer.padding_side  = 'left'` before tokenizing the input.
-        use_fast=False,
     )
+    image_processor = processor.image_processor
+    
+    # Use the same tokenizer as the processor to ensure consistent token IDs
+    tokenizer = processor.tokenizer
+    tokenizer.model_max_length = data_args.model_max_length
+    tokenizer.padding_side = "left"  # flash Attention version of Qwen2.5_VL
 
     # avoid processing these in dataset
     image_processor.max_pixels = int(data_args.max_pixels)
@@ -589,7 +859,10 @@ def make_vlm_dataloader(cfg):
         train_dataset,
         batch_size=cfg.datasets.vlm_data.per_device_batch_size,
         collate_fn=data_collator,
-        num_workers=4,
+        num_workers=8,          # 使用多进程加载数据
+        pin_memory=True,        # 使用锁页内存加速 GPU 传输
+        prefetch_factor=4,      # 每个 worker 预取 4 个 batch
+        persistent_workers=True # 保持 worker 进程存活
     )
 
     return {
@@ -598,6 +871,7 @@ def make_vlm_dataloader(cfg):
 
 
 from transformers import AutoTokenizer, AutoProcessor
+
 
 if __name__ == "__main__":
     import debugpy
@@ -613,16 +887,15 @@ if __name__ == "__main__":
     cfg = OmegaConf.load(args.config_yaml)
     
     data_args = cfg.datasets.vlm_data
-    image_processor = AutoProcessor.from_pretrained(
+    processor = AutoProcessor.from_pretrained(
         cfg.framework.qwenvl.base_vlm,
-    ).image_processor
-
-    tokenizer = transformers.AutoTokenizer.from_pretrained(
-        cfg.framework.qwenvl.base_vlm,
-        model_max_length=data_args.model_max_length,
-        padding_side="left",
-        use_fast=False,
     )
+    image_processor = processor.image_processor
+
+    # Use the same tokenizer as the model will use to ensure consistent token IDs
+    tokenizer = processor.tokenizer
+    tokenizer.model_max_length = data_args.model_max_length
+    tokenizer.padding_side = "left"
 
     # avoid processing these in dataset
     image_processor.max_pixels = data_args.max_pixels

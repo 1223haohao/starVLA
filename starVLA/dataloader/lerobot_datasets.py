@@ -9,7 +9,7 @@ from typing import Sequence
 from omegaconf import OmegaConf
 
 from starVLA.dataloader.gr00t_lerobot.datasets import LeRobotSingleDataset, LeRobotMixtureDataset
-from starVLA.dataloader.gr00t_lerobot.mixtures import DATASET_NAMED_MIXTURES
+from starVLA.dataloader.gr00t_lerobot.mixtures import DATASET_NAMED_MIXTURES, parse_mixture_spec
 from starVLA.dataloader.gr00t_lerobot.data_config import ROBOT_TYPE_CONFIG_MAP
 from starVLA.dataloader.gr00t_lerobot.embodiment_tags import ROBOT_TYPE_TO_EMBODIMENT_TAG, EmbodimentTag
 
@@ -20,7 +20,7 @@ def make_LeRobotSingleDataset(
     data_root_dir: Path | str,
     data_name: str,
     robot_type: str,
-    delete_pause_frame: bool = False,
+    delete_pause_frame: bool = True,
     data_cfg: dict | None = None,
 ) -> LeRobotSingleDataset:
     """
@@ -65,24 +65,38 @@ def get_vla_dataset(
 ) -> LeRobotMixtureDataset:
     """
     Get a LeRobotMixtureDataset object.
+
+    Supports per-dataset data_root_dir for flexible multi-source training.
+    Each dataset in the mixture can specify its own data_root, or use the default from data_cfg.
     """
-    data_root_dir = data_cfg.data_root_dir
+    default_data_root_dir = data_cfg.data_root_dir
     data_mix = data_cfg.data_mix
-    delete_pause_frame = data_cfg.get("delete_pause_frame", False)
+    delete_pause_frame = data_cfg.get("delete_pause_frame", True)
     mixture_spec = DATASET_NAMED_MIXTURES[data_mix]
+
+    # Parse mixture spec to handle both old and new formats
+    parsed_mixture_spec = parse_mixture_spec(mixture_spec)
+
     included_datasets, filtered_mixture_spec = set(), []
-    for d_name, d_weight, robot_type in mixture_spec:  
-        dataset_key = (d_name, robot_type)  
+    for d_name, d_weight, robot_type, per_dataset_root in parsed_mixture_spec:
+        dataset_key = (d_name, robot_type)
         if dataset_key in included_datasets:
             print(f"Skipping Duplicate Dataset: `{(d_name, d_weight, robot_type)}`")
             continue
 
         included_datasets.add(dataset_key)
-        filtered_mixture_spec.append((d_name, d_weight, robot_type))
+        filtered_mixture_spec.append((d_name, d_weight, robot_type, per_dataset_root))
 
     dataset_mixture = []
-    for d_name, d_weight, robot_type in filtered_mixture_spec:
-        dataset_mixture.append((make_LeRobotSingleDataset(Path(data_root_dir), d_name, robot_type, delete_pause_frame=delete_pause_frame, data_cfg=data_cfg), d_weight))
+    for d_name, d_weight, robot_type, per_dataset_root in filtered_mixture_spec:
+        # Use per-dataset root if specified, otherwise use default
+        data_root = Path(per_dataset_root) if per_dataset_root else Path(default_data_root_dir)
+        dataset_mixture.append((make_LeRobotSingleDataset(data_root, d_name, robot_type, delete_pause_frame=delete_pause_frame, data_cfg=data_cfg), d_weight))
+
+    # Extract metadata_config from data_cfg if available
+    metadata_config = data_cfg.get("metadata_config", {
+        "percentile_mixing_method": "min_max",
+    })
 
     return LeRobotMixtureDataset(
         dataset_mixture,
@@ -90,6 +104,7 @@ def get_vla_dataset(
         balance_dataset_weights=balance_dataset_weights,
         balance_trajectory_weights=balance_trajectory_weights,
         seed=seed,
+        metadata_config=metadata_config,
         data_cfg=data_cfg,
         **kwargs,
     )

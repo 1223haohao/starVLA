@@ -1,23 +1,46 @@
+# 设置 Python 环境（关键！）
+export PATH="/data/lh/projects/envs/starVLA/bin:$PATH"
+export LD_LIBRARY_PATH="/data/lh/projects/envs/starVLA/lib:$LD_LIBRARY_PATH"
+export PYTHONPATH="/data/lh/project/starVLA:$PYTHONPATH"  # 添加项目根目录到 PYTHONPATH
 
+bash /data/lh/clash-for-linux-backup/start.sh
 
-export NCCL_SOCKET_IFNAME=bond0
-export NCCL_IB_HCA=mlx5_2,mlx5_3
+source /etc/profile.d/clash.sh
 
-# used for check save when communication
+proxy_on
+
+export WANDB_API_KEY="0f46f05b89b1a32af9b4553b24e56f2300f02a01"
+
+# 验证环境
+echo "========== 环境检查 =========="
+echo "Python 路径: $(which python)"
+echo "Python 版本: $(python --version)"
+python -c "import torch; print(f'PyTorch 版本: {torch.__version__}'); print(f'CUDA 可用: {torch.cuda.is_available()}')"
+python -c "import accelerate; print(f'Accelerate 版本: {accelerate.__version__}')"
+echo "=============================="
+
+# 用于通信检查和容错
 export NCCL_BLOCKING_WAIT=1
 export NCCL_ASYNC_ERROR_HANDLING=1
-export NCCL_TIMEOUT=1000  # timeout set to 1 hour (unit: seconds)
+export NCCL_TIMEOUT=1000  # 超时设置为 1 小时 (单位: seconds)
+
+# 数据加载优化
+export OMP_NUM_THREADS=2  # 降低以减少与DataLoader worker的竞争
+export MKL_NUM_THREADS=2  # MKL线程数
+export CUDA_LAUNCH_BLOCKING=0  # 异步CUDA操作
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True  # 优化显存分配
 
 ###########################################################################################
 # === Please modify the following paths according to your environment ===
-Framework_name=QwenFast
-freeze_module_list=''
-base_vlm=playground/Pretrained_models/Qwen3-VL-4B-Instruct-Action
-config_yaml=./examples/LIBERO/train_files/starvla_cotrain_libero.yaml
-libero_data_root=playground/Datasets/LEROBOT_LIBERO_DATA
+Framework_name=QwenPI
+freeze_module_list='action_model'
+base_vlm=/data/lh/projects/starVLA/model/Qwen3-VL-4B-Instruct
+config_yaml=./examples/CoTrainVLM/train_files/starvla_cotrain_libero.yaml
+libero_data_root=/data/lh/projects/starVLA/dataset
 data_mix=libero_all
 run_root_dir=./results/Checkpoints
-run_id=1207_libero4in1_qwen3fast_cotrain
+run_id=1211_starvla_qwenpi_single_node_lr1e-5_normed_data
+vlm_data=3eed_drone,3eed_quad,3eed_waymo,mono3Drefer,pixmo_cap_qa,grefexp_xyxy,fineCopsRef_train_xyxy,gres_xyxy,refcocojia_xyxy,refcoco_xyxy,refcocog_xyxy
 # === End of environment variable configuration ===
 ###########################################################################################
 
@@ -52,25 +75,5 @@ accelerate launch \
   --wandb_project starVLA_Cotrain \
   --wandb_entity jinhuiye \
   # --is_debug True
-
-
-
-##### Multi-Server Multi-GPU training script #####
-  # accelerate launch \
-  #   --config_file starVLA/config/deepseeds/deepspeed_zero2.yaml \
-  #   --main_process_ip $MASTER_ADDR \
-  #   --main_process_port $MASTER_PORT \
-  #   --machine_rank $SLURM_PROCID \
-  #   --num_machines $SLURM_NNODES \
-  #   --num_processes=${TOTAL_GPUS} \
-  #   starVLA/training/train_starvla.py \
-  #   --config_yaml ${config_yaml} \
-  #   --framework.name ${Framework_name} \
-  #   --framework.qwenvl.base_vlm ${base_vlm} \
-  #   --run_root_dir ${run_root_dir} \
-  #   --run_id ${run_id} \
-  #   --wandb_project your_project \
-  #   --wandb_entity your_name
-##### Multi-Server Multi-GPU training script #####
 
 

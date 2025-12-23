@@ -62,6 +62,10 @@ class LeRobotStateActionMetadata(LeRobotModalityField):
         ...,
         description="The end index of the modality in the concatenated state/action vector",
     )
+    outer_idx: Optional[int] = Field(
+        default=None,
+        description="The outer index for nested array structures (e.g., which arm for end effector data)",
+    )
     rotation_type: Optional[RotationType] = Field(
         default=None, description="The type of rotation for the modality"
     )

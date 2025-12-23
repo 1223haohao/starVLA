@@ -83,21 +83,32 @@ def build_param_lr_groups(model, cfg):
             print(f"⚠️ freeze module path does not exist: {freeze_path}")
             continue
 
-    for module_name, lr in lr_cfg.items():
+    # Create param groups, ensuring no parameter appears in multiple groups
+    # Process modules in order from most specific to least specific
+    sorted_module_names = sorted(lr_cfg.keys(), key=lambda x: (-len(x.split(".")), x))
+
+    for module_name in sorted_module_names:
         if module_name == "base":
             continue
-        # try to find the module under vla by module_name (support nested paths)
+
+        # try to find the module under model by module_name (support nested paths)
         module = model
         try:
             for attr in module_name.split("."):
                 module = getattr(module, attr)
-            # filter out frozen parameters
-            params = [p for p in module.parameters() if id(p) not in frozen_params]
-            if params:  # only add param group if there are trainable parameters
-                param_groups.append({"params": params, "lr": lr, "name": module_name})
-                used_params.update(id(p) for p in params)
+
+            # Get trainable parameters for this module
+            module_params = [p for p in module.parameters() if id(p) not in frozen_params]
+
+            # Only add parameters that haven't been assigned to any group yet
+            new_params = [p for p in module_params if id(p) not in used_params]
+
+            if new_params:
+                param_groups.append({"params": new_params, "lr": lr_cfg[module_name], "name": module_name})
+                used_params.update(id(p) for p in new_params)
+
         except AttributeError:
-            ReferenceError(f"⚠️ module path `{module_name}` not found in vla")
+            print(f"⚠️ module path `{module_name}` not found in model")
 
     # assign base learning rate to the remaining unused parameters (exclude frozen ones)
     other_params = [p for p in model.parameters() if id(p) not in used_params and id(p) not in frozen_params]

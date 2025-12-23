@@ -40,14 +40,21 @@ def build_dataloader(cfg, dataset_py="lerobot_datasets_oxe"): # TODO now here on
         vla_dataset_cfg = cfg.datasets.vla_data
 
         vla_dataset = get_vla_dataset(data_cfg=vla_dataset_cfg)
+
+        # 从配置中获取 num_workers，默认为 8
+        num_workers = getattr(vla_dataset_cfg, 'num_workers', 8)
+        prefetch_factor = getattr(vla_dataset_cfg, 'prefetch_factor', 2)
         
         vla_train_dataloader = DataLoader(
             vla_dataset,
             batch_size=cfg.datasets.vla_data.per_device_batch_size,
             collate_fn=collate_fn,
-            num_workers=4,
-            # shuffle=True
-        )        
+            num_workers=num_workers,
+            prefetch_factor=prefetch_factor if num_workers > 0 else None,
+            persistent_workers=True if num_workers > 0 else False,  # 保持workers存活，减少重启开销
+            pin_memory=True,  # 加速 GPU 传输
+            shuffle=True
+        )            
         if dist.get_rank() == 0: 
             
             output_dir = Path(cfg.output_dir)
