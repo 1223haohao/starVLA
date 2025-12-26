@@ -62,6 +62,11 @@ class EmbodimentTag(Enum):
     The AgiBot A2D robot (dual-arm mobile manipulator).
     """
 
+    R1_PRO = "r1_pro"
+    """
+    The R1Pro robot (dual-arm mobile manipulator).
+    """
+
 # Embodiment tag string: to projector index in the Action Expert Module
 EMBODIMENT_TAG_MAPPING = {
     EmbodimentTag.NEW_EMBODIMENT.value: 31,
@@ -73,6 +78,7 @@ EMBODIMENT_TAG_MAPPING = {
     EmbodimentTag.FRANKA.value: 25,
     EmbodimentTag.GALAXEA_R1_LITE.value: 27,
     EmbodimentTag.AGIBOT_A2D.value: 28,
+    EmbodimentTag.R1_PRO.value: 29,
 }
 
 # Robot type to embodiment tag mapping
@@ -86,4 +92,5 @@ ROBOT_TYPE_TO_EMBODIMENT_TAG = {
     "fourier_gr1_arms_waist": EmbodimentTag.GR1,
     "galaxea_r1_lite_computed_ee": EmbodimentTag.GALAXEA_R1_LITE,
     "agibot_a2d": EmbodimentTag.AGIBOT_A2D,
+    "R1Pro": EmbodimentTag.R1_PRO,
 }

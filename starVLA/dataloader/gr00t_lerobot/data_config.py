@@ -1263,6 +1263,108 @@ class AgiBotA2DDataConfig:
 ###########################################################################################
 
 
+class R1ProDataConfig:
+    """
+    Data config for R1Pro robot with direct joint-level actions.
+
+    This config is for R1Pro datasets with:
+    - Three camera views: left_wrist, right_wrist, head (RGB)
+    - State observations: robot state (256-dim) and camera relative poses (21-dim)
+    - Actions: 23-dim vector representing base, torso, left_arm, left_gripper, right_arm, right_gripper
+    """
+
+    # Video observations - three camera views (RGB only)
+    video_keys = [
+        "video.left_wrist_rgb",
+        "video.right_wrist_rgb",
+        "video.head_rgb",
+    ]
+
+    # State keys - robot state and camera relative poses
+    state_keys = [
+        "state.robot_state",  # 256-dim robot state
+        "state.cam_rel_poses",  # 21-dim camera relative poses
+    ]
+
+    # Action keys - split the 23-dim action vector into individual components
+    action_keys = [
+        # Base (3 dimensions: indices 0-2)
+        "action.base_x", "action.base_y", "action.base_theta",
+        # Torso (4 dimensions: indices 3-6)
+        "action.torso_joint1", "action.torso_joint2", "action.torso_joint3", "action.torso_joint4",
+        # Left arm (7 dimensions: indices 7-13)
+        "action.left_arm_joint1", "action.left_arm_joint2", "action.left_arm_joint3",
+        "action.left_arm_joint4", "action.left_arm_joint5", "action.left_arm_joint6",
+        "action.left_arm_joint7",
+        # Left gripper (1 dimension: index 14)
+        "action.left_gripper",
+        # Right arm (7 dimensions: indices 15-21)
+        "action.right_arm_joint1", "action.right_arm_joint2", "action.right_arm_joint3",
+        "action.right_arm_joint4", "action.right_arm_joint5", "action.right_arm_joint6",
+        "action.right_arm_joint7",
+        # Right gripper (1 dimension: index 22)
+        "action.right_gripper",
+    ]
+
+    language_keys = ["annotation.human.action.task_description"]
+    observation_indices = [0]
+    action_indices = list(range(8))
+
+    def modality_config(self):
+        video_modality = ModalityConfig(
+            delta_indices=self.observation_indices,
+            modality_keys=self.video_keys,
+        )
+        state_modality = ModalityConfig(
+            delta_indices=self.observation_indices,
+            modality_keys=self.state_keys,
+        )
+        action_modality = ModalityConfig(
+            delta_indices=self.action_indices,
+            modality_keys=self.action_keys,
+        )
+        language_modality = ModalityConfig(
+            delta_indices=self.observation_indices,
+            modality_keys=self.language_keys,
+        )
+        modality_configs = {
+            "video": video_modality,
+            "state": state_modality,
+            "action": action_modality,
+            "language": language_modality,
+        }
+        return modality_configs
+
+    def transform(self) -> ModalityTransform:
+        transforms = [
+            # Video transforms
+            # VideoToTensor(apply_to=self.video_keys),
+            # VideoResize(apply_to=self.video_keys, height=224, width=224, interpolation="linear"),
+            # VideoColorJitter(
+            #     apply_to=self.video_keys,
+            #     brightness=0.3,
+            #     contrast=0.4,
+            #     saturation=0.5,
+            #     hue=0.08,
+            # ),
+            # VideoToNumpy(apply_to=self.video_keys),
+
+            # State transforms
+            StateActionToTensor(apply_to=self.state_keys),
+
+            # Action transforms - data loader automatically handles indexing based on modality.json
+            StateActionToTensor(apply_to=self.action_keys),
+            StateActionTransform(
+                apply_to=self.action_keys,
+                normalization_modes={key: "min_max" for key in self.action_keys},
+            ),
+        ]
+        return ComposedModalityTransform(transforms=transforms)
+
+
+###########################################################################################
+
+
 
 ROBOT_TYPE_CONFIG_MAP = {
     "libero_franka": Libero4in1DataConfig(),
@@ -1278,5 +1380,6 @@ ROBOT_TYPE_CONFIG_MAP = {
     # Aliases for mixtures.py compatibility
     "galaxea_r1_lite_computed_ee": GalaxeaUnifiedComputedEEConfig(),
     "agibot_a2d": AgiBotA2DDataConfig(),
+    "R1Pro": R1ProDataConfig(),
 }
 

@@ -60,6 +60,7 @@ class _QWen3_VL_Interface(nn.Module):
             dtype=torch.bfloat16,
         )
         processor = AutoProcessor.from_pretrained(model_id)
+        print("Type of Processor: ", type(processor))
         processor.tokenizer.padding_side = "left"
 
         self.model = model

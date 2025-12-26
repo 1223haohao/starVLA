@@ -77,7 +77,29 @@ DATASET_NAMED_MIXTURES = {
     ],
 
     "BEHAVIOR_challenge": [
-        ("BEHAVIOR_challenge", 1.0, "R1Pro"),
+        ("behavior-1k", 1.0, "R1Pro", "/robot_data"),
+    ],
+
+    # ============================================================================
+    # Mixed datasets: Galaxea + Behavior-1k
+    # ============================================================================
+    "galaxea_behavior_mix": [
+        # Galaxea datasets (you can add more as needed)
+        ("Adjust_The_Air_Conditioner_Temperature_20250711_006", 1.0, "galaxea_r1_lite_computed_ee", "/data/lh/data/galaxea"),
+        ("Arrange_Fruits_20250819_011", 1.0, "galaxea_r1_lite_computed_ee", "/data/lh/data/galaxea"),
+        ("Arrange_The_Fruits_20250716_006", 1.0, "galaxea_r1_lite_computed_ee", "/data/lh/data/galaxea"),
+        ("Clean_The_Sink_20250710_006", 1.0, "galaxea_r1_lite_computed_ee", "/data/lh/data/galaxea"),
+        ("Pour_Water_20250801_012", 1.0, "galaxea_r1_lite_computed_ee", "/data/lh/data/galaxea"),
+        # Behavior-1k (all 50 tasks)
+        ("behavior-1k", 1.0, "R1Pro", "/robot_data"),
+    ],
+    
+    # Smaller version for testing
+    "galaxea_behavior_test": [
+        # One galaxea task
+        ("Adjust_The_Air_Conditioner_Temperature_20250711_006", 1.0, "galaxea_r1_lite_computed_ee", "/data/lh/data/galaxea"),
+        # Behavior-1k (can use task_id filter in yaml to select specific tasks)
+        ("behavior-1k", 1.0, "R1Pro", "/robot_data"),
     ],
 
 

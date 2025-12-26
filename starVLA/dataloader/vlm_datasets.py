@@ -136,6 +136,8 @@ class CephStorageClient:
 def read_jsonl_ceph(ceph_config, path):
     """
     Read JSONL file from Ceph storage
+
+    Also supports JSON array format (e.g., [{...}, {...}]) by auto-detecting the format.
     """
     verify_ssl = ceph_config.get("verify_ssl", True)
     client = CephStorageClient(
@@ -146,9 +148,25 @@ def read_jsonl_ceph(ceph_config, path):
         verify_ssl=verify_ssl
     )
 
-    content = client.read_file_bytes(path)
-    lines = content.decode("utf-8").strip().split('\n')
+    content_bytes = client.read_file_bytes(path)
+    content = content_bytes.decode("utf-8").strip()
 
+    # Detect if the content is a JSON array (starts with '[')
+    if content.startswith('['):
+        # Handle as JSON array
+        try:
+            result = json.loads(content)
+            if isinstance(result, list):
+                return result
+            else:
+                rank0_print(f"Warning: Expected JSON array, got {type(result)} in {path}")
+                return [result]
+        except json.JSONDecodeError as e:
+            rank0_print(f"Warning: Failed to parse JSON array in {path}: {e}")
+            return []
+
+    # Handle as JSONL (one JSON object per line)
+    lines = content.split('\n')
     result = []
     for line_num, line in enumerate(lines, 1):
         line = line.strip()
@@ -332,7 +350,7 @@ class LazySupervisedDataset(Dataset):
             #         ann["data_path"] = ann["raw_data"]["data_root"]
             for ann in annotations:
                 ann["data_path"] = data["data_path"]
-                if "/data/3D" in ann["image"]:
+                if 'image' in ann and "/data/3D" in ann["image"]:
                     ann["image"] = ann["image"].replace("/data/linweifeng/data/3D", "/data/linweifeng/data/3d_data")
 
             list_data_dict += annotations

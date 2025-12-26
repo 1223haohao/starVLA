@@ -205,11 +205,19 @@ class LeRobotSingleDataset(Dataset):
         else:
             self.tag = embodiment_tag
 
-        self._metadata = self._get_metadata(EmbodimentTag(self.tag))
-
-        # LeRobot-specific config
+        # LeRobot-specific config (must be initialized before _get_metadata for task_id filtering)
         self._lerobot_modality_meta = self._get_lerobot_modality_meta()
         self._lerobot_info_meta = self._get_lerobot_info_meta()
+        
+        # Per-task normalization support
+        self._per_task_norm = self.data_cfg.get("per_task_norm", False) if self.data_cfg else False
+        self._per_task_metadata = {}  # task_id -> DatasetMetadata
+        
+        self._metadata = self._get_metadata(EmbodimentTag(self.tag))
+        
+        # If per_task_norm is enabled, preload statistics for all filtered tasks
+        if self._per_task_norm:
+            self._load_per_task_metadata(EmbodimentTag(self.tag))
         self._data_path_pattern = self._get_data_path_pattern()
         self._video_path_pattern = self._get_video_path_pattern()
         self._chunk_size = self._get_chunk_size()
@@ -388,27 +396,58 @@ class LeRobotSingleDataset(Dataset):
             }
 
         # 2. Dataset statistics
-        stats_path = self.dataset_path / LE_ROBOT_STATS_FILENAME
+        # For task-organized datasets (like behavior-1k), support per-task statistics
+        task_id_filter = self._parse_task_id_filter()
+        if task_id_filter is not None:
+            # Use task-specific stats file
+            task_ids_str = "_".join(str(t) for t in sorted(task_id_filter))
+            stats_filename = f"stats_gr00t_task_{task_ids_str}.json"
+        else:
+            stats_filename = LE_ROBOT_STATS_FILENAME
+        stats_path = self.dataset_path / "meta" / stats_filename if task_id_filter else self.dataset_path / LE_ROBOT_STATS_FILENAME
+        
         try:
             with open(stats_path, "r") as f:
                 le_statistics = json.load(f)
             for stat in le_statistics.values():
                 DatasetStatisticalValues.model_validate(stat)
+            if task_id_filter is not None:
+                print(f"Loaded task-specific statistics from {stats_path}")
         except (FileNotFoundError, ValidationError) as e:
             print(f"Failed to load dataset statistics: {e}")
             print(f"Calculating dataset statistics for {self.dataset_name}")
+            
             # Get all parquet files in the dataset paths
             parquet_files = list((self.dataset_path).glob(LE_ROBOT_DATA_FILENAME))
             parquet_files_filtered = []
-            #  parquet_files[0].name = "episode_033675.parquet" is broken file
+            
+            # Filter by task_id if specified (for task-organized datasets)
             for pf in parquet_files:
+                # Skip known broken files
                 if "episode_033675.parquet" in pf.name:
                     continue
+                
+                # Apply task_id filter based on directory name
+                if task_id_filter is not None:
+                    # Extract task id from path like "data/task-0000/episode_xxx.parquet"
+                    parent_dir = pf.parent.name  # e.g., "task-0000"
+                    if parent_dir.startswith("task-"):
+                        try:
+                            file_task_id = int(parent_dir.split("-")[1])
+                            if file_task_id not in task_id_filter:
+                                continue
+                        except (IndexError, ValueError):
+                            pass
+                
                 parquet_files_filtered.append(pf)
+            
+            if task_id_filter is not None:
+                print(f"Computing statistics for task_ids {sorted(task_id_filter)}: {len(parquet_files_filtered)} parquet files")
             
             le_statistics = calculate_dataset_statistics(parquet_files_filtered)
             with open(stats_path, "w") as f:
                 json.dump(le_statistics, f, indent=4)
+            print(f"Saved statistics to {stats_path}")
         dataset_statistics = {}
         for our_modality in ["state", "action"]:
             dataset_statistics[our_modality] = {}
@@ -434,8 +473,137 @@ class LeRobotSingleDataset(Dataset):
 
         return metadata
 
+    def _load_per_task_metadata(self, embodiment_tag: EmbodimentTag):
+        """Load per-task metadata for per_task_norm mode.
+        
+        This loads individual stats_gr00t_task_X.json files for each task,
+        allowing each task to use its own normalization parameters.
+        """
+        task_id_filter = self._parse_task_id_filter()
+        if task_id_filter is None:
+            # Get all available task IDs from the dataset
+            data_path = self.lerobot_info_meta.get("data_path", "")
+            if "task-" not in data_path:
+                print("Warning: per_task_norm is only supported for task-organized datasets")
+                return
+            
+            # Scan for available task directories
+            task_dirs = list((self.dataset_path / "data").glob("task-*"))
+            task_id_filter = set()
+            for td in task_dirs:
+                try:
+                    task_id = int(td.name.split("-")[1])
+                    task_id_filter.add(task_id)
+                except (IndexError, ValueError):
+                    continue
+        
+        print(f"Loading per-task statistics for {len(task_id_filter)} tasks...")
+        
+        for task_id in sorted(task_id_filter):
+            stats_path = self.dataset_path / "meta" / f"stats_gr00t_task_{task_id}.json"
+            if not stats_path.exists():
+                print(f"Warning: stats_gr00t_task_{task_id}.json not found. "
+                      f"Run 'python scripts/precompute_per_task_stats.py --data_path {self.dataset_path}' first.")
+                continue
+            
+            # Load task-specific statistics
+            try:
+                with open(stats_path, "r") as f:
+                    le_statistics = json.load(f)
+                
+                # Build metadata similar to _get_metadata
+                le_modality_meta = self._lerobot_modality_meta
+                simplified_modality_meta = self._metadata.modalities
+                
+                dataset_statistics = {}
+                for our_modality in ["state", "action"]:
+                    dataset_statistics[our_modality] = {}
+                    for subkey in simplified_modality_meta[our_modality]:
+                        dataset_statistics[our_modality][subkey] = {}
+                        state_action_meta = le_modality_meta.get_key_meta(f"{our_modality}.{subkey}")
+                        if state_action_meta is None:
+                            continue
+                        le_modality = state_action_meta.original_key
+                        if le_modality not in le_statistics:
+                            continue
+                        for stat_name in le_statistics[le_modality]:
+                            indices = np.arange(state_action_meta.start, state_action_meta.end)
+                            stat = np.array(le_statistics[le_modality][stat_name])
+                            dataset_statistics[our_modality][subkey][stat_name] = stat[indices].tolist()
+                
+                task_metadata = DatasetMetadata(
+                    statistics=dataset_statistics,
+                    modalities=simplified_modality_meta,
+                    embodiment_tag=embodiment_tag,
+                )
+                self._per_task_metadata[task_id] = task_metadata
+                print(f"  Loaded statistics for task {task_id}")
+                
+            except Exception as e:
+                print(f"Warning: Failed to load statistics for task {task_id}: {e}")
+        
+        print(f"Loaded per-task metadata for {len(self._per_task_metadata)} tasks")
+
+    def _parse_task_id_filter(self) -> set[int] | None:
+        """Parse task_id filter from data_cfg.
+        
+        This filter ONLY applies to task-organized datasets like behavior-1k,
+        where data_path uses "task-" prefix (e.g., "data/task-{episode_chunk}/...").
+        
+        Datasets using "chunk-" prefix (like galaxea, agibot) are NOT affected,
+        even if they have multiple chunks (chunks are for capacity, not tasks).
+        
+        Returns:
+            set[int] | None: Set of task IDs to include, or None if no filter.
+        """
+        if self.data_cfg is None:
+            return None
+        
+        task_id = self.data_cfg.get("task_id", None)
+        
+        if task_id is None or task_id == "all":
+            return None
+        
+        # Check if this is a task-organized dataset by looking at data_path pattern
+        # behavior-1k uses: "data/task-{episode_chunk}/..."
+        # galaxea/agibot use: "data/chunk-{episode_chunk}/..."
+        data_path = self.lerobot_info_meta.get("data_path", "")
+        if "task-" not in data_path:
+            # This is NOT a task-organized dataset, skip task_id filtering
+            return None
+        
+        if isinstance(task_id, int):
+            return {task_id}
+        
+        if isinstance(task_id, str):
+            # Parse comma-separated string like "0,1,2"
+            try:
+                return {int(t.strip()) for t in task_id.split(",")}
+            except ValueError:
+                print(f"Warning: Invalid task_id format '{task_id}', loading all tasks")
+                return None
+        
+        if isinstance(task_id, (list, tuple)):
+            return {int(t) for t in task_id}
+        
+        print(f"Warning: Unknown task_id type {type(task_id)}, loading all tasks")
+        return None
+
     def _get_trajectories(self) -> tuple[np.ndarray, np.ndarray]:
-        """Get the trajectories in the dataset."""
+        """Get the trajectories in the dataset.
+        
+        Supports task_id filtering for datasets like behavior-1k where 
+        task_id = episode_index // chunk_size.
+        
+        task_id in data_cfg can be:
+            - None or "all": load all tasks
+            - int: load single task (e.g., 0)
+            - list[int]: load multiple tasks (e.g., [0, 1, 2])
+            - str: comma-separated task ids (e.g., "0,1,2")
+        """
+        # Parse task_id filter from data_cfg
+        task_id_filter = self._parse_task_id_filter()
+        
         # Get trajectory lengths, IDs, and whitelist from dataset metadata
         # v2.0
         if self._lerobot_version == "v2.0":
@@ -445,8 +613,17 @@ class LeRobotSingleDataset(Dataset):
             trajectory_ids = []
             trajectory_lengths = []
             for episode in episode_metadata:
-                trajectory_ids.append(episode["episode_index"])
+                ep_idx = episode["episode_index"]
+                # Apply task_id filter if specified
+                if task_id_filter is not None:
+                    ep_task_id = ep_idx // self.chunk_size
+                    if ep_task_id not in task_id_filter:
+                        continue
+                trajectory_ids.append(ep_idx)
                 trajectory_lengths.append(episode["length"])
+            
+            if task_id_filter is not None:
+                print(f"Filtered to task_ids {sorted(task_id_filter)}: {len(trajectory_ids)} trajectories")
             return np.array(trajectory_ids), np.array(trajectory_lengths)
         # v3.0
         elif self._lerobot_version == "v3.0":
@@ -460,7 +637,13 @@ class LeRobotSingleDataset(Dataset):
             for file_path in file_paths:
                 episodes_data = pd.read_parquet(file_path)
                 for index, episode in episodes_data.iterrows():
-                    trajectory_ids.append(episode["episode_index"])
+                    ep_idx = episode["episode_index"]
+                    # Apply task_id filter if specified
+                    if task_id_filter is not None:
+                        ep_task_id = ep_idx // self.chunk_size
+                        if ep_task_id not in task_id_filter:
+                            continue
+                    trajectory_ids.append(ep_idx)
                     trajectory_lengths.append(episode["length"])
 
                     # TODO auto map key? just map to file_path and file_from_index
@@ -472,6 +655,8 @@ class LeRobotSingleDataset(Dataset):
                     }
                     self.trajectory_ids_to_metadata[trajectory_ids[-1]] = episode_meta
 
+            if task_id_filter is not None:
+                print(f"Filtered to task_ids {sorted(task_id_filter)}: {len(trajectory_ids)} trajectories")
             # 这里应该可以直接读取到 save index 信息
             return np.array(trajectory_ids), np.array(trajectory_lengths)
 
@@ -489,7 +674,13 @@ class LeRobotSingleDataset(Dataset):
         # @BUG
         # fast get static steps @fangjing --> don't use hash to dynamic sample
         # 
-        steps_filename =  "steps_data_index.pkl"
+        # When task_id filter is used, create a separate cache file
+        task_id_filter = self._parse_task_id_filter()
+        if task_id_filter is not None:
+            task_ids_str = "_".join(str(t) for t in sorted(task_id_filter))
+            steps_filename = f"steps_data_index_task_{task_ids_str}.pkl"
+        else:
+            steps_filename = "steps_data_index.pkl"
         steps_path = self.dataset_path / "meta" / steps_filename
         
         # Try to load cached steps first
@@ -996,6 +1187,23 @@ class LeRobotSingleDataset(Dataset):
         return f"{self.dataset_name} ({len(self)} steps)"
 
 
+    def get_episode_task_id(self, trajectory_id: int) -> int | None:
+        """Get the task_id for a given episode (trajectory).
+        
+        For task-organized datasets (like behavior-1k), task_id = episode_index // chunk_size.
+        For other datasets, returns None.
+        """
+        data_path = self.lerobot_info_meta.get("data_path", "")
+        if "task-" not in data_path:
+            return None
+        return trajectory_id // self.chunk_size
+
+    def get_task_metadata(self, task_id: int) -> DatasetMetadata | None:
+        """Get the metadata for a specific task (for per_task_norm mode)."""
+        if not self._per_task_norm:
+            return None
+        return self._per_task_metadata.get(task_id)
+
     def __getitem__(self, index: int) -> dict:
         """Get the data for a single step in a trajectory.
 
@@ -1026,7 +1234,17 @@ class LeRobotSingleDataset(Dataset):
             action.append(data[action_key])
         action = np.concatenate(action, axis=1)
         
-        return dict(action=action, image=images, language=language)
+        result = dict(action=action, image=images, language=language)
+        
+        # Add task_id for per_task_norm mode
+        if self._per_task_norm:
+            task_id = self.get_episode_task_id(trajectory_id)
+            result["task_id"] = task_id
+            # Also include task-specific statistics if available
+            if task_id is not None and task_id in self._per_task_metadata:
+                result["task_statistics"] = self._per_task_metadata[task_id].statistics
+        
+        return result
 
     def get_step_data(self, trajectory_id: int, base_index: int) -> dict:
         """Get the RAW data for a single step in a trajectory. No transforms are applied.
